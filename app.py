@@ -67,6 +67,11 @@ with st.sidebar:
     m_weight = 1.0 - v_weight
     st.info(f"動能訊號權重: **{m_weight:.0%}**")
 
+    st.markdown("### 🔢 訊號放大係數")
+    signal_scale_pct = st.slider("訊號放大（%）", 0, 200, 50, 5, help="例如 50 表示 50%")
+    signal_scale = float(signal_scale_pct) / 100.0
+    st.info(f"訊號放大係數: **{signal_scale_pct:.0f}%**")
+
     st.markdown("### 📏 持倉限制")
     col_a, col_b = st.columns(2)
     min_w = col_a.number_input("最低持倉", 0.0, 1.0, 0.50, 0.05, format="%.2f")
@@ -85,7 +90,7 @@ with st.sidebar:
         start_year = st.slider("起始年份", 1900, _CURRENT_YEAR - 1, 1990)
         end_year = st.slider("結束年份", 1950, _CURRENT_YEAR, _CURRENT_YEAR)
     else:
-        start_year = st.slider("起始年份", 2003, _CURRENT_YEAR - 1, 2009)
+        start_year = st.slider("起始年份", 1995, _CURRENT_YEAR - 1, 2009)
         end_year = st.slider("結束年份", 2010, _CURRENT_YEAR, _CURRENT_YEAR)
 
     force_dl = st.checkbox("🔄 強制重新下載數據", value=False)
@@ -95,7 +100,7 @@ with st.sidebar:
 col1, col2, col3, col4 = st.columns(4)
 col1.markdown('<span class="info-badge">📑 AQR Factor Timing</span>', unsafe_allow_html=True)
 col2.markdown(f'<span class="info-badge">📅 {start_year}–{end_year}</span>', unsafe_allow_html=True)
-col3.markdown(f'<span class="info-badge">⚖️ V:{v_weight:.0%} M:{m_weight:.0%}</span>', unsafe_allow_html=True)
+col3.markdown(f'<span class="info-badge">⚖️ V:{v_weight:.0%} M:{m_weight:.0%} S:{signal_scale_pct:.0f}%</span>', unsafe_allow_html=True)
 col4.markdown(f'<span class="info-badge">📏 [{min_w:.0%}, {max_w:.0%}]</span>', unsafe_allow_html=True)
 
 # ── Data Source Info Panel ──
@@ -128,8 +133,8 @@ with st.expander("🔗 資料來源與最新日期驗證", expanded=True):
         - 資料庫最新日期：**`{_tw_latest}`**
         - 即時股價：[Yahoo Finance 0050.TW](https://finance.yahoo.com/quote/0050.TW/)
         - 0050 基金資訊：[元大官網](https://www.yuantaetfs.com/#/RtNav/Ts0050)
-        - 大盤 P/E 趨勢：[MacroMicro 財經M平方](https://www.macromicro.me/charts/14352/taiwan-taiex-pe-ratio)
-        - 歷史本益比河流圖：[Goodinfo! 台灣股市資訊網](https://goodinfo.tw/tw/ShowK_LineChart.asp?STOCK_ID=%E5%8A%A0%E6%AC%A5%E6%8C%87%E6%95%B8)
+        - 大盤 P/E 趨勢：[MacroMicro 財經M平方](https://www.macromicro.me/charts/13940/tai-wan-tai-gu-ben-yi-bi-yu-tai-gu-qu-shi)
+        - 歷史本益比河流圖：[Goodinfo! 台灣股市資訊網](https://goodinfo.tw/tw/ShowK_ChartFlow.asp?RPT_CAT=PER&STOCK_ID=%E5%8A%A0%E6%AC%8A%E6%8C%87%E6%95%B8&CHT_CAT=WEEK)
         """)
 
 # ── Methodology ──
@@ -144,7 +149,8 @@ $$\text{Signal}_{V,t} = \frac{EP_t - \text{Median}(EP_{1:t})}{\text{P95}(EP_{1:t
 $$\text{Signal}_{M,t} = \frac{\text{Mom}_t - \text{Median}(\text{Mom}_{1:t})}{\text{P95}(\text{Mom}_{1:t}) - \text{P5}(\text{Mom}_{1:t})}$$
 
 **3. 混合訊號與倉位**
-$$\text{Target Weight}_t = 100\% + 0.5 \times \text{Signal}_{V,t} + 0.5 \times \text{Signal}_{M,t}$$
+$$\text{Target Weight}_t = 100\% + s \times \big(w_v \cdot \text{Signal}_{V,t} + w_m \cdot \text{Signal}_{M,t}\big)$$
+其中 $s$ 為「訊號放大係數」（signal scale），例如 $s=0.5$ 表示 50\%。
 
 Clip to **[50%, 150%]**, with T+1 execution.
 
@@ -158,6 +164,7 @@ if run_btn:
         value_weight=v_weight, momentum_weight=m_weight,
         momentum_lookback=mom_lookback, min_weight=min_w, max_weight=max_w,
         min_window=min_window, transaction_cost=tc / 10000.0,
+        signal_scale=signal_scale,
         use_short_momentum=(mom_lookback < 12),
         short_momentum_lookback=mom_lookback,
     )
@@ -339,7 +346,7 @@ if run_btn:
               - *計算依據：過去 {config.momentum_lookback} 個月之超額回報相較歷史中位數之標準化分佈*
             
             #### 3. 建議持股比例決策
-            - **未限制混合訊號**: $100\% + 50\% \\times ({v_weight:.1f} \\times {us_live_val:+.4f} + {m_weight:.1f} \\times {us_live_mom:+.4f}) = {(1.0 + 0.5 * us_live_vm)*100:.1f}\\%$
+            - **未限制混合訊號**: $100\% + {signal_scale_pct:.0f}\% \\times ({v_weight:.1f} \\times {us_live_val:+.4f} + {m_weight:.1f} \\times {us_live_mom:+.4f}) = {(1.0 + signal_scale * us_live_vm)*100:.1f}\\%$
             - **Clip 限制區間**: `[{config.min_weight:.0%}, {config.max_weight:.0%}]`
             - **最終建議持股比例**: **`{us_live_weight:.1%}`**
             """)
@@ -366,8 +373,8 @@ if run_btn:
 
             **佐證連結（驗證數值）：**
             - [Yahoo Finance 0050.TW（即時 Trailing P/E）](https://finance.yahoo.com/quote/0050.TW/)
-            - [MacroMicro 財經M平方 — 台股本益比趨勢圖](https://www.macromicro.me/charts/14352/taiwan-taiex-pe-ratio)
-            - [Goodinfo! 台灣股市資訊網 — 加權指數本益比河流圖](https://goodinfo.tw/tw/ShowK_LineChart.asp?STOCK_ID=%E5%8A%A0%E6%AC%A5%E6%8C%87%E6%95%B8)
+            - [MacroMicro 財經M平方 — 台股本益比趨勢圖](https://www.macromicro.me/charts/13940/tai-wan-tai-gu-ben-yi-bi-yu-tai-gu-qu-shi)
+            - [Goodinfo! 台灣股市資訊網 — 加權指數本益比河流圖](https://goodinfo.tw/tw/ShowK_ChartFlow.asp?RPT_CAT=PER&STOCK_ID=%E5%8A%A0%E6%AC%8A%E6%8C%87%E6%95%B8&CHT_CAT=WEEK)
 
             #### 2. 歷史 PE 序列建構方式
             歷史月度 PE 的建構方式：
@@ -383,7 +390,7 @@ if run_btn:
               - 動能回看期: **{config.momentum_lookback} 個月**
 
             #### 4. 建議持股比例決策
-            - **未限制混合訊號**: $100\% + 50\% \\times ({v_weight:.1f} \\times {tw_live_val:+.4f} + {m_weight:.1f} \\times {tw_live_mom:+.4f}) = {(1.0 + 0.5 * tw_live_vm)*100:.1f}\\%$
+            - **未限制混合訊號**: $100\% + {signal_scale_pct:.0f}\% \\times ({v_weight:.1f} \\times {tw_live_val:+.4f} + {m_weight:.1f} \\times {tw_live_mom:+.4f}) = {(1.0 + signal_scale * tw_live_vm)*100:.1f}\\%$
             - **Clip 限制區間**: `[{config.min_weight:.0%}, {config.max_weight:.0%}]`
             - **最終建議持股比例**: **`{tw_live_weight:.1%}`**
             """)
@@ -449,9 +456,65 @@ if run_btn:
             st.warning("⚠️ **負動能曝險**：VM Timing 策略展現顯著的負 Momentum Beta，"
                        "這與清流君所指出的「擇時策略本質上是逆動能操作」一致。")
 
-    # ── Raw Data Preview ──
+# ── Raw Data Preview ──
     with st.expander("🗃️ 原始數據預覽"):
-        st.dataframe(result.portfolio_df.tail(24).style.format("{:.4f}"), use_container_width=True)
+        # 複製回測結果準備顯示
+        display_df = result.portfolio_df.copy()
+        
+        # 根據市場合併估值 (CAPE/PE) 與資料來源資訊
+        if "美股" in market:
+            display_df["CAPE"] = sp500_df["CAPE"].reindex(display_df.index)
+            display_df["資料狀態"] = "Robert Shiller 官方數據"
+            
+            # 判斷美股推估月份 (通常是最後一個月，因 Shiller 數據會有延遲)
+            current_month = pd.Timestamp.now().to_period("M")
+            is_estimated = display_df.index.to_period("M") == current_month
+            display_df.loc[is_estimated, "資料狀態"] = "即時推估 (Yahoo Finance)"
+            
+            # 調整欄位順序
+            cols = ["CAPE", "資料狀態"] + [c for c in display_df.columns if c not in ["CAPE", "資料狀態"]]
+            display_df = display_df[cols]
+            
+            st.markdown("### 📝 資料說明與計算方式")
+            st.markdown("""
+            - **真實歷史資料 (Robert Shiller 官方數據)**：來自 [Shiller Data](https://shillerdata.com/) 每月發布的 `ie_data.xls`，為真實的標準化數據。
+            - **即時推估資料 (Yahoo Finance)**：由於 Shiller 數據通常落後一個月，為了產生當下最新的交易訊號，**本月（最新月）**的 CAPE 為推估值。
+              - **推估來源**：[Yahoo Finance ^GSPC](https://finance.yahoo.com/quote/%5EGSPC/)
+              - **推估公式**：`最新 CAPE = 前一個月 CAPE × (Yahoo Finance 即時股價 / 前一個月 Shiller 股價)`
+            """)
+            
+        else:
+            display_df["PE (0050)"] = tw_pe["PE_median"].reindex(display_df.index)
+            
+            # 映射 data_fetcher.py 中標記的 source
+            if "source" in tw_pe.columns:
+                source_map = {
+                    "database": "真實歷史資料 (Goodinfo)",
+                    "estimated": "即時推估 (Yahoo Finance)"
+                }
+                display_df["資料狀態"] = tw_pe["source"].reindex(display_df.index).map(source_map).fillna("未知")
+            else:
+                display_df["資料狀態"] = "未知"
+                
+            # 調整欄位順序
+            cols = ["PE (0050)", "資料狀態"] + [c for c in display_df.columns if c not in ["PE (0050)", "資料狀態"]]
+            display_df = display_df[cols]
+            
+            st.markdown("### 📝 資料說明與計算方式")
+            st.markdown("""
+            - **真實歷史資料 (Goodinfo)**：來自Goodinfo下載的歷史大盤本益比 CSV 資料庫。將每週資料對齊至每月，取當月中位數作為歷史 PE 序列。
+            - **即時推估資料 (Yahoo Finance)**：當前時間超過 CSV 資料庫涵蓋範圍時，系統會自動呼叫 API 補齊最新月份的缺口。
+              - **推估來源**：[Yahoo Finance 0050.TW](https://finance.yahoo.com/quote/0050.TW/)
+              - **推估參數**：直接抓取 API 回傳之 `trailingPE` (滾動本益比) 作為當前最新 P/E。
+              - **計算邏輯**：`Trailing P/E = 最新 0050 收盤價 / 過去四季 EPS 總和`。使用者可隨時至 Yahoo Finance 確認此數值。
+            """)
+
+        # 針對數值欄位設定小數點第四位格式，避開文字欄位 (如"資料狀態") 以免報錯
+        float_cols = display_df.select_dtypes(include=['float64', 'float32']).columns
+        format_dict = {c: "{:.4f}" for c in float_cols}
+        
+        # 顯示 Dataframe (預設顯示最後 24 個月)
+        st.dataframe(display_df.tail(24).style.format(formatter=format_dict), use_container_width=True)
 
 else:
     # ── Landing Page ──

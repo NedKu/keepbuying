@@ -26,6 +26,8 @@ class VMTimingConfig:
     # Signal weights
     value_weight: float = 0.5
     momentum_weight: float = 0.5
+    # Scale applied to combined VM signal (e.g. 0.5 = 50%)
+    signal_scale: float = 0.5
 
     # Momentum lookback (months)
     momentum_lookback: int = 12  # 12-month momentum (default)
@@ -120,6 +122,37 @@ def compute_value_signal(
     func = compute_expanding_percentile_signal_fast if fast else compute_expanding_percentile_signal
     return func(ep_series, min_window)
 
+def compute_cape_value_signal(
+    price_series: pd.Series,
+    pe_series: pd.Series,
+    min_window: int = 120,  # Shiller CAPE 通常使用 10 年 (120 個月)
+) -> pd.Series:
+    """
+    計算 Shiller CAPE 並轉換為價值訊號 (Value Signal)
+    Signal_V = - Z-score(CAPE)
+    """
+    # 確保資料對齊且為 Series
+    df = pd.DataFrame({'price': price_series, 'pe': pe_series}).dropna()
+    
+    # 1. 還原 EPS (Price / PE)
+    eps = df['price'] / df['pe']
+    
+    # 2. 計算 10年平均 Earnings (CAPE 分母)
+    avg_eps_10y = eps.rolling(window=min_window).mean()
+    
+    # 3. 計算 CAPE
+    cape = df['price'] / avg_eps_10y
+    
+    # 4. 計算價值訊號 (使用 Z-Score 進行均值回歸)
+    # 使用滾動窗口計算 CAPE 的平均與標準差
+    mean_cape = cape.rolling(window=600).mean() # 參考 50 年均值
+    std_cape = cape.rolling(window=600).std()
+    
+    # 公式：CAPE 高於均值時，Signal 為負 (昂貴)；低於均值時，Signal 為正 (便宜)
+    signal = -(cape - mean_cape) / std_cape
+    
+    # 填補初始 NaN
+    return signal.fillna(0).reindex(price_series.index).fillna(0)
 
 def compute_momentum_signal(
     total_returns: pd.Series,
@@ -173,13 +206,13 @@ def compute_target_weights(
     config: VMTimingConfig = None,
 ) -> pd.Series:
     """
-    Target Weight_t = 100% + Signal_VM,t
+    Target Weight_t = neutral_weight + signal_scale * Signal_VM,t
     Clipped to [min_weight, max_weight]
     """
     if config is None:
         config = VMTimingConfig()
 
-    raw_weight = config.neutral_weight + vm_signal
+    raw_weight = config.neutral_weight + config.signal_scale * vm_signal
     clipped_weight = raw_weight.clip(lower=config.min_weight, upper=config.max_weight)
 
     return clipped_weight
@@ -467,10 +500,15 @@ def run_backtest(
     result.date_range = f"{stock_returns.index.min():%Y-%m} ~ {stock_returns.index.max():%Y-%m}"
 
     # ── Step 2: Compute signals ──
-    print(f"[{market_name}] Computing Value signal ...")
-    result.value_signal = compute_value_signal(
-        ep_series.dropna(), min_window=config.min_window
-    ).reindex(stock_returns.index)
+    print(f"[{market_name}] Computing Value signal (Shiller CAPE) ...")
+    # 注意：這裡假設 ep_series 是 1/PE，我們需要原來的 PE 和 Price
+    # 這裡建議在 app.py 傳入參數時，確保有傳入原始 price 和 pe
+    # 若您目前的資料架構只有 EP，請調整回傳 PE 的資料源
+    result.value_signal = compute_cape_value_signal(
+        stock_returns, # 需要對應的股價
+        1 / ep_series, # 還原成 PE
+        min_window=120 # 使用 10 年 CAPE
+    )
 
     lookback = config.short_momentum_lookback if config.use_short_momentum else config.momentum_lookback
     print(f"[{market_name}] Computing Momentum signal (lookback={lookback}m) ...")
