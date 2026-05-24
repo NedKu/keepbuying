@@ -9,3 +9,4 @@ statsmodels>=0.14.0
 yfinance>=0.2.30
 requests>=2.31.0
 scipy>=1.11.0
+fastparquet>=2026.0.0

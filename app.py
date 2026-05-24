@@ -61,6 +61,16 @@ with st.sidebar:
     st.markdown("## ⚙️ 策略參數設定")
     market = st.selectbox("📊 選擇市場", ["🇺🇸 美股 S&P 500 (百年回測)", "🇹🇼 台股 0050 ETF"], index=0)
 
+    # 台股估值方法 - 僅使用 Trailing P/E
+    # 注意：台股 Shiller CAPE 需要通膨調整後的10年平均盈餘數據，
+    # MacroMicro 的 CAPE (43.72) 與簡單的10年PE平均 (23.18) 計算方式不同，
+    # 由於無法取得正確的 CAPE 數據，台股僅使用 Trailing P/E
+    tw_valuation_mode = "Trailing P/E"
+    if "台股" in market:
+        st.info("📈 **台股估值方法**: Trailing P/E (尾隨本益比)\n\n"
+                "⚠️ 注意：台股 Shiller CAPE 需要通膨調整後的10年平均盈餘數據，"
+                "目前無法從公開來源取得，因此僅使用 Trailing P/E。")
+
     st.markdown("---")
     st.markdown("### 📐 訊號權重")
     v_weight = st.slider("價值訊號權重", 0.0, 1.0, 0.5, 0.05)
@@ -68,7 +78,7 @@ with st.sidebar:
     st.info(f"動能訊號權重: **{m_weight:.0%}**")
 
     st.markdown("### 🔢 訊號放大係數")
-    signal_scale_pct = st.slider("訊號放大（%）", 0, 200, 50, 5, help="例如 50 表示 50%")
+    signal_scale_pct = st.slider("訊號放大（%）", 0, 200, 100, 5, help="例如 50 表示 50%")
     signal_scale = float(signal_scale_pct) / 100.0
     st.info(f"訊號放大係數: **{signal_scale_pct:.0f}%**")
 
@@ -80,17 +90,17 @@ with st.sidebar:
     st.markdown("### 🔄 動能參數")
     default_lookback_index = 0 if "美股" in market else 2  # 12個月 (index 0) for US, 3個月 (index 2) for TW
     mom_lookback = st.selectbox("動能回看期", [12, 6, 3, 1], index=default_lookback_index, format_func=lambda x: f"{x} 個月")
-    min_window = st.slider("最小擴展窗口 (月)", 24, 120, 60, 6)
+    min_window = st.slider("最小擴展窗口 (月)", 12, 120, 24, 6)
 
     st.markdown("### 💰 交易成本")
     tc = st.number_input("單邊交易成本 (bps)", 0, 100, 10, 5)
 
     st.markdown("### 📅 回測期間")
     if "美股" in market:
-        start_year = st.slider("起始年份", 1900, _CURRENT_YEAR - 1, 1990)
+        start_year = st.slider("起始年份", 1900, _CURRENT_YEAR - 1, 1995)
         end_year = st.slider("結束年份", 1950, _CURRENT_YEAR, _CURRENT_YEAR)
     else:
-        start_year = st.slider("起始年份", 1995, _CURRENT_YEAR - 1, 2009)
+        start_year = st.slider("起始年份", 1995, _CURRENT_YEAR - 1, 1995)
         end_year = st.slider("結束年份", 2010, _CURRENT_YEAR, _CURRENT_YEAR)
 
     force_dl = st.checkbox("🔄 強制重新下載數據", value=False)
@@ -176,7 +186,9 @@ if run_btn:
             ff_df = fetch_ff_factors(force_dl)
             sp500_df = fetch_sp500_returns(shiller_df, force_dl)
             tw_df = fetch_tw0050_data(force_dl)
-            tw_pe = fetch_tw_pe_data(force_dl)
+            # 根據選擇的估值方法決定是否使用 CAPE
+            use_tw_cape = "CAPE" in tw_valuation_mode if "台股" in market else False
+            tw_pe = fetch_tw_pe_data(force_dl, use_cape=use_tw_cape)
 
             if "美股" in market:
                 stock_ret = sp500_df["Total_Return"].dropna()
@@ -225,19 +237,42 @@ if run_btn:
         us_live_vm = us_vm_sig.iloc[-1]
         us_live_weight = us_weights.iloc[-1]
 
-        # ─── 計算【台股】當前即時訊號與配置 ───
+        # ─── 計算【台灣加權指數】當前即時訊號與配置 ───
+        # 注意: 使用台灣加權指數的PE數據來計算訊號，用於指引0050.TW的買賣策略
         tw_full_ret = tw_df["Total_Return"].dropna()
         tw_full_ep = tw_pe["EP"].reindex(tw_full_ret.index).interpolate().ffill().bfill()
         tw_full_rf = tw_df["RF_Monthly"].reindex(tw_full_ret.index).ffill().fillna(0.015 / 12)
+        
+        # Diagnostic logging for TW signal calculation
+        valuation_type = tw_pe["valuation_type"].iloc[0] if "valuation_type" in tw_pe.columns else "Unknown"
+        print(f"\n[TW SIGNAL] 台灣加權指數 VM 訊號計算")
+        print(f"[TW SIGNAL] 估值方法: {valuation_type}")
+        print(f"[TW SIGNAL] 數據範圍: {tw_full_ret.index[0].date()} 到 {tw_full_ret.index[-1].date()}")
+        print(f"[TW SIGNAL] PE數據範圍: {tw_full_ep.index[0].date()} 到 {tw_full_ep.index[-1].date()}")
+        print(f"[TW SIGNAL] 參數: min_window={config.min_window}, momentum_lookback={config.momentum_lookback}個月")
+        
         tw_val_sig = compute_value_signal(tw_full_ep, min_window=config.min_window)
         tw_mom_sig = compute_momentum_signal(tw_full_ret, tw_full_rf, lookback=config.momentum_lookback, min_window=config.min_window)
+        
+        # Log signal statistics
+        tw_val_nonzero = (tw_val_sig != 0).sum()
+        tw_mom_nonzero = (tw_mom_sig != 0).sum()
+        tw_val_first = tw_val_sig[tw_val_sig != 0].index[0] if tw_val_nonzero > 0 else None
+        tw_mom_first = tw_mom_sig[tw_mom_sig != 0].index[0] if tw_mom_nonzero > 0 else None
+        print(f"[TW SIGNAL] 價值訊號: {tw_val_nonzero}個非零值, 首個非零於 {tw_val_first.date() if tw_val_first else 'None'}")
+        print(f"[TW SIGNAL] 動能訊號: {tw_mom_nonzero}個非零值, 首個非零於 {tw_mom_first.date() if tw_mom_first else 'None'}")
+        
         tw_vm_sig = compute_vm_signal(tw_val_sig, tw_mom_sig, config)
         tw_weights = compute_target_weights(tw_vm_sig, config)
+        print(f"[TW SIGNAL] 當前持股權重: {tw_weights.iloc[-1]:.1%}")
 
         tw_live_date = tw_weights.index[-1]
         tw_live_price = tw_df["Price"].iloc[-1]
-        # Real-time trailing PE from Yahoo Finance (0050.TW trailingPE)
+        
+        # 台股使用 Trailing P/E (即時本益比) from Yahoo Finance
+        # 注意：真正的 Shiller CAPE 需要通膨調整後的10年平均盈餘，無法從公開來源取得
         tw_live_cape = get_tw_live_pe()
+        
         tw_live_val = tw_val_sig.iloc[-1]
         tw_live_mom = tw_mom_sig.iloc[-1]
         tw_live_vm = tw_vm_sig.iloc[-1]
@@ -281,15 +316,16 @@ if run_btn:
     with col_tw:
         st.markdown(f"""
         <div class="card" style="border-top: 4px solid #8B5CF6;">
-            <div style="font-size: 1.2rem; font-weight: 700; color: #8B5CF6; margin-bottom: 0.5rem;">🇹🇼 台股 0050 ETF</div>
+            <div style="font-size: 1.2rem; font-weight: 700; color: #8B5CF6; margin-bottom: 0.5rem;">🇹🇼 台灣加權指數 → 0050 ETF 策略</div>
+            <div style="font-size: 0.75rem; color: #94A3B8; margin-bottom: 0.5rem;">基於台灣加權指數的VM訊號指引0050.TW買賣</div>
             <div style="font-size: 0.85rem; color: #94A3B8; margin-bottom: 1rem;">數據更新時間：{tw_live_date.strftime('%Y-%m-%d')}</div>
             <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.8rem; margin-bottom: 1rem;">
                 <div class="metric-card">
-                    <div class="metric-label">即時價格</div>
+                    <div class="metric-label">0050 即時價格</div>
                     <div class="metric-value" style="font-size: 1.3rem;">{tw_live_price:,.2f}</div>
                 </div>
                 <div class="metric-card">
-                    <div class="metric-label">即時 P/E 估值</div>
+                    <div class="metric-label">加權指數 P/E</div>
                     <div class="metric-value" style="font-size: 1.3rem; color: #EAB308;">{tw_live_cape:.2f}</div>
                 </div>
                 <div class="metric-card">
@@ -302,7 +338,7 @@ if run_btn:
                 </div>
             </div>
             <div class="metric-card" style="border: 2px solid #EAB308; background: rgba(234, 179, 8, 0.05);">
-                <div class="metric-label" style="color: #EAB308; font-weight: 600;">建議持股比例 (Weight)</div>
+                <div class="metric-label" style="color: #EAB308; font-weight: 600;">0050 建議持股比例 (Weight)</div>
                 <div class="metric-value" style="color: #EAB308; font-size: 2rem;">{tw_live_weight:.1%}</div>
             </div>
         </div>
@@ -352,24 +388,30 @@ if run_btn:
             """)
             
         with tab_tw:
-            # tw_live_cape comes directly from Yahoo Finance 0050.TW trailingPE
-            tw_hist_cape = tw_pe["CAPE"].iloc[-1] if len(tw_pe) > 0 else tw_live_cape
+            # 台股使用 Trailing P/E (尾隨本益比)
+            valuation_label = "Trailing P/E (尾隨本益比)"
+            valuation_desc = "最近12個月本益比"
+            
+            # Calculate implied EPS based on the live valuation metric
             tw_implied_eps = tw_live_price / tw_live_cape if tw_live_cape > 0 else 0
 
             st.markdown(f"""
-            #### 1. 即時 P/E 估值 — 直接來源 (Real-Time from Yahoo Finance)
+            #### 1. 即時 P/E 估值 — 直接來源
 
-            > ⚠️ **此數值為真實數據**，非從股價推算，直接來自 Yahoo Finance API：
-            > `yf.Ticker("0050.TW").info["trailingPE"]`
+            > ⚠️ **估值方法**：{valuation_label}
+            > **說明**：{valuation_desc}
+            >
+            > 📌 **注意**：台股 Shiller CAPE (席勒本益比) 需要通膨調整後的10年平均盈餘數據，
+            > MacroMicro 顯示約 43.72，但需付費訂閱。本系統使用 Trailing P/E 作為替代。
 
             | 欄位 | 數值 |
             |---|---|
             | 今日 0050 收盤價 ($P_{{live}}$) | `{tw_live_price:,.2f}` TWD |
-            | **即時 Trailing P/E** | **`{tw_live_cape:.2f}`** 倍 |
+            | **即時 {valuation_label}** | **`{tw_live_cape:.2f}`** 倍 |
             | 隱含每股盈餘 (EPS) | `{tw_implied_eps:.4f}` TWD |
             | 即時盈餘殖利率 ($EP_{{live}}$) | `{1/tw_live_cape:.4%}` |
 
-            **計算公式**：$EP_{{live}} = 1 / P/E_{{live}} = 1 / {tw_live_cape:.2f} = {1/tw_live_cape:.4%}$
+            **計算公式**：$EP_{{live}} = 1 / {valuation_label} = 1 / {tw_live_cape:.2f} = {1/tw_live_cape:.4%}$
 
             **佐證連結（驗證數值）：**
             - [Yahoo Finance 0050.TW（即時 Trailing P/E）](https://finance.yahoo.com/quote/0050.TW/)
@@ -377,9 +419,11 @@ if run_btn:
             - [Goodinfo! 台灣股市資訊網 — 加權指數本益比河流圖](https://goodinfo.tw/tw/ShowK_ChartFlow.asp?RPT_CAT=PER&STOCK_ID=%E5%8A%A0%E6%AC%8A%E6%8C%87%E6%95%B8&CHT_CAT=WEEK)
 
             #### 2. 歷史 PE 序列建構方式
+            **Trailing P/E 計算方式**：使用最近 12 個月的本益比，更敏感於短期變化。
+            
             歷史月度 PE 的建構方式：
             $$PE(t) = \\frac{{Price(t)}}{{EPS_{{implied}}}} = \\frac{{Price(t)}}{{{tw_implied_eps:.4f}}}$$
-            其中 $EPS_{{implied}}$ = 當前收盤價 / 當前真實 trailingPE，用以錨定歷史序列。
+            其中 $EPS_{{implied}}$ = 當前收盤價 / 當前 {valuation_label}，用以錨定歷史序列。
 
             #### 3. 擇時訊號計算結果
             - 滾動估值百分位數 (Expanding Window):
@@ -483,8 +527,22 @@ if run_btn:
               - **推估公式**：`最新 CAPE = 前一個月 CAPE × (Yahoo Finance 即時股價 / 前一個月 Shiller 股價)`
             """)
             
+            # 顯示最新的CAPE值供驗證
+            st.markdown("### ✅ 最新 CAPE 數據驗證")
+            us_latest_cape = sp500_df["CAPE"].iloc[-1]
+            us_latest_price = sp500_df["Price"].iloc[-1]
+            us_latest_ep = 1.0 / us_latest_cape if us_latest_cape > 0 else 0
+            st.info(f"""
+            **美股 S&P 500 最新估值數據：**
+            - 最新 CAPE: **{us_latest_cape:.4f}** 倍
+            - 最新價格: **${us_latest_price:,.2f}**
+            - 盈餘殖利率 (EP): **{us_latest_ep:.4%}**
+            """)
+            
         else:
+            # 台股使用 Trailing P/E (尾隨本益比)
             display_df["PE (0050)"] = tw_pe["PE_median"].reindex(display_df.index)
+            display_col_name = "PE (0050)"
             
             # 映射 data_fetcher.py 中標記的 source
             if "source" in tw_pe.columns:
@@ -497,7 +555,7 @@ if run_btn:
                 display_df["資料狀態"] = "未知"
                 
             # 調整欄位順序
-            cols = ["PE (0050)", "資料狀態"] + [c for c in display_df.columns if c not in ["PE (0050)", "資料狀態"]]
+            cols = [display_col_name, "資料狀態"] + [c for c in display_df.columns if c not in [display_col_name, "資料狀態"]]
             display_df = display_df[cols]
             
             st.markdown("### 📝 資料說明與計算方式")
@@ -507,6 +565,22 @@ if run_btn:
               - **推估來源**：[Yahoo Finance 0050.TW](https://finance.yahoo.com/quote/0050.TW/)
               - **推估參數**：直接抓取 API 回傳之 `trailingPE` (滾動本益比) 作為當前最新 P/E。
               - **計算邏輯**：`Trailing P/E = 最新 0050 收盤價 / 過去四季 EPS 總和`。使用者可隨時至 Yahoo Finance 確認此數值。
+            
+            ⚠️ **關於 Shiller CAPE**：台股的真正 Shiller CAPE (席勒本益比) 需要通膨調整後的10年平均盈餘數據。
+            MacroMicro 顯示的台股 CAPE 約為 43.72，但該數據需要付費訂閱才能取得。
+            本系統使用 Trailing P/E 作為替代指標。
+            """)
+            
+            # 顯示最新的PE值供驗證
+            st.markdown("### ✅ 最新 PE 數據驗證")
+            tw_latest_pe = tw_pe["PE_median"].iloc[-1]
+            tw_latest_price = tw_df["Price"].iloc[-1]
+            tw_latest_ep = 1.0 / tw_latest_pe if tw_latest_pe > 0 else 0
+            st.info(f"""
+            **台灣加權指數最新估值數據：**
+            - 最新 Trailing P/E: **{tw_latest_pe:.4f}** 倍
+            - 0050 最新價格: **NT${tw_latest_price:,.2f}**
+            - 盈餘殖利率 (EP): **{tw_latest_ep:.4%}**
             """)
 
         # 針對數值欄位設定小數點第四位格式，避開文字欄位 (如"資料狀態") 以免報錯

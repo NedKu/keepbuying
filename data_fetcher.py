@@ -303,8 +303,9 @@ def fetch_tw0050_data(force_download: bool = False) -> pd.DataFrame:
 # ─────────────────────────────────────────────────────────
 # 5. Taiwan 0050 ETF P/E Ratio (支援 CSV YYMmm 格式與編碼偵測)
 # ─────────────────────────────────────────────────────────
-def fetch_tw_pe_data(force_download: bool = False, start_year: int = 2015) -> pd.DataFrame:
-    cache_path = DATA_DIR / "tw_pe_data.parquet"
+def fetch_tw_pe_data(force_download: bool = False, start_year: int = 2015, use_cape: bool = False) -> pd.DataFrame:
+    cache_suffix = "_cape" if use_cape else ""
+    cache_path = DATA_DIR / f"tw_pe_data{cache_suffix}.parquet"
     if cache_path.exists() and not force_download:
         return pd.read_parquet(cache_path, engine="fastparquet")
 
@@ -386,25 +387,68 @@ def fetch_tw_pe_data(force_download: bool = False, start_year: int = 2015) -> pd
         except Exception as e:
             print(f"[WARN] Failed to fetch live PE: {e}")
 
-    monthly_pe["CAPE"] = monthly_pe["PE_median"]
+    # ====== 計算 Trailing P/E (12個月平均) ======
+    # 注意：台股 Shiller CAPE 需要通膨調整後的10年平均盈餘數據
+    # MacroMicro 的 CAPE (約43.72) 與簡單的10年PE平均計算方式不同
+    # 由於無法取得正確的 CAPE 數據，台股僅使用 Trailing P/E
+    if use_cape:
+        print("[WARN] Taiwan Shiller CAPE requires inflation-adjusted 10-year earnings data.")
+        print("[WARN] MacroMicro CAPE (~43.72) cannot be obtained without paid subscription.")
+        print("[INFO] Falling back to Trailing P/E (12-month average) for Taiwan weighted index...")
+    
+    # 使用 Trailing P/E (最近12個月平均)
+    print("[INFO] Using Trailing P/E (12-month average) for Taiwan weighted index...")
+    monthly_pe["CAPE"] = monthly_pe["PE_median"].rolling(window=12, min_periods=12).mean()
     monthly_pe["EP"] = 1.0 / monthly_pe["CAPE"]
-    monthly_pe = monthly_pe[["CAPE", "EP", "PE_median", "PE_mean", "n", "source"]]
+    monthly_pe["valuation_type"] = "Trailing P/E (12M Avg)"
+    
+    # 診斷信息
+    first_pe_idx = monthly_pe["CAPE"].first_valid_index()
+    if first_pe_idx is not None:
+        print(f"[INFO] First valid Trailing P/E at {first_pe_idx}, value={monthly_pe.loc[first_pe_idx, 'CAPE']:.2f}")
+    
+    monthly_pe = monthly_pe[["CAPE", "EP", "PE_median", "PE_mean", "n", "source", "valuation_type"]]
     monthly_pe.to_parquet(cache_path, engine="fastparquet")
     return monthly_pe
 
 def get_tw_live_pe() -> float:
-    """加入多次重試與防呆機制的即時 PE 獲取"""
+    """
+    獲取台灣加權指數的即時PE (Trailing P/E)
+    優先從MacroMicro獲取，失敗則使用Yahoo Finance的0050.TW作為代理
+    """
+    # 方案1: 嘗試從MacroMicro獲取台灣加權指數PE
+    try:
+        print("[INFO] Attempting to fetch Taiwan weighted index PE from MacroMicro...")
+        url = "https://www.macromicro.me/charts/13940/tai-wan-tai-gu-ben-yi-bi-yu-tai-gu-qu-shi"
+        resp = requests.get(url, timeout=10)
+        resp.raise_for_status()
+        
+        # 嘗試從HTML中提取PE值 (簡單的正則表達式)
+        import re
+        # 尋找類似 "PE: 15.5" 或 "本益比: 15.5" 的模式
+        match = re.search(r'(?:PE|本益比|PER)[:\s]+(\d+\.?\d*)', resp.text, re.IGNORECASE)
+        if match:
+            pe_value = float(match.group(1))
+            print(f"[INFO] Got Taiwan weighted index PE from MacroMicro: {pe_value:.2f}")
+            return pe_value
+    except Exception as e:
+        print(f"[WARN] Could not fetch from MacroMicro: {e}")
+    
+    # 方案2: 使用Yahoo Finance的0050.TW作為代理
     for attempt in range(3):
         try:
+            print(f"[INFO] Attempting to fetch 0050.TW PE from Yahoo Finance (attempt {attempt+1})...")
             info = yf.Ticker("0050.TW").info
             if isinstance(info, dict) and "trailingPE" in info and info["trailingPE"] is not None:
-                return float(info["trailingPE"])
+                pe_value = float(info["trailingPE"])
+                print(f"[INFO] Got 0050.TW Trailing PE from Yahoo Finance: {pe_value:.2f}")
+                return pe_value
         except Exception as e:
             print(f"[WARN] Could not fetch live 0050 PE (attempt {attempt+1}): {e}")
         time.sleep(1)
     
-    # 完全抓不到時的安全回退值，確保系統繼續運作
-    print("[WARN] Using fallback PE for 0050.TW (25.0)")
+    # 方案3: 完全抓不到時的安全回退值，確保系統繼續運作
+    print("[WARN] Using fallback PE for Taiwan market (25.0)")
     return 25.0
 
 # ─────────────────────────────────────────────────────────
@@ -415,7 +459,7 @@ def get_us_risk_free_rate(ff_df: pd.DataFrame = None) -> pd.Series:
         ff_df = fetch_ff_factors()
     return ff_df["RF"]
 
-def load_all_data(force_download: bool = False) -> dict:
+def load_all_data(force_download: bool = False, use_tw_cape: bool = False) -> dict:
     data = {}
     print("=" * 60)
     print("Loading all datasets for VM Timing Backtest")
@@ -441,8 +485,9 @@ def load_all_data(force_download: bool = False) -> dict:
         print(f"  ✗ TW 0050 failed: {e}")
 
     try:
-        data["tw_pe"] = fetch_tw_pe_data(force_download)
-        print(f"  ✓ TW P/E loaded")
+        data["tw_pe"] = fetch_tw_pe_data(force_download, use_cape=use_tw_cape)
+        valuation_type = "CAPE (10Y Avg)" if use_tw_cape else "Trailing P/E"
+        print(f"  ✓ TW P/E loaded ({valuation_type})")
     except Exception as e:
         print(f"  ✗ TW P/E failed: {e}")
 

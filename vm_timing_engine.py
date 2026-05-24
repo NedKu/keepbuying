@@ -41,7 +41,7 @@ class VMTimingConfig:
     neutral_weight: float = 1.00  # 100% = fully invested
 
     # Minimum expanding window size before generating signals
-    min_window: int = 60  # At least 5 years of history
+    min_window: int = 24  # At least 2 years of history (reduced from 60 for TW data coverage)
 
     # Use short momentum instead of 12-month
     use_short_momentum: bool = False
@@ -80,6 +80,11 @@ def compute_expanding_percentile_signal(
             signal.iloc[i] = 0.0
         else:
             signal.iloc[i] = (series.iloc[i] - median_val) / denom
+
+    # Log diagnostic info for first non-NaN signal
+    first_valid_idx = signal.first_valid_index()
+    if first_valid_idx is not None:
+        print(f"[DEBUG] Signal computation: min_window={min_window}, first valid signal at {first_valid_idx}, value={signal.loc[first_valid_idx]:.6f}")
 
     return signal
 
@@ -500,14 +505,12 @@ def run_backtest(
     result.date_range = f"{stock_returns.index.min():%Y-%m} ~ {stock_returns.index.max():%Y-%m}"
 
     # ── Step 2: Compute signals ──
-    print(f"[{market_name}] Computing Value signal (Shiller CAPE) ...")
-    # 注意：這裡假設 ep_series 是 1/PE，我們需要原來的 PE 和 Price
-    # 這裡建議在 app.py 傳入參數時，確保有傳入原始 price 和 pe
-    # 若您目前的資料架構只有 EP，請調整回傳 PE 的資料源
-    result.value_signal = compute_cape_value_signal(
-        stock_returns, # 需要對應的股價
-        1 / ep_series, # 還原成 PE
-        min_window=120 # 使用 10 年 CAPE
+    print(f"[{market_name}] Computing Value signal ...")
+    # Use compute_value_signal which works with EP (Earnings Yield) series
+    # This is the correct approach for both US (CAPE) and Taiwan (Trailing P/E) markets
+    result.value_signal = compute_value_signal(
+        ep_series,
+        min_window=config.min_window,
     )
 
     lookback = config.short_momentum_lookback if config.use_short_momentum else config.momentum_lookback
